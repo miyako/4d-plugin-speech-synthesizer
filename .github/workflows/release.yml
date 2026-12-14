@@ -88,10 +88,35 @@ jobs:
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$base/Plugins/Default"
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "${{ env.SRC_DIR }}/Objs"
 
+      # The plugin includes <sphelper.h> (SAPI helpers: SpEnumTokens,
+      # SpGetDescription, SpGetTokenFromId), which needs ATL's atlbase.h.
+      # windows-latest (Visual Studio 18) ships no ATL. The ATL component
+      # installs into the default MSVC only, so build with the toolset whose
+      # MSVC folder actually has atlbase.h (same approach as the fleet's
+      # ATL/MFC plugins, e.g. capture-with-preview).
+      - name: install ATL and select toolset
+        shell: pwsh
+        run: |
+          $installerDir = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer"
+          $vsPath = & "$installerDir/vswhere.exe" -latest -products * -property installationPath
+          if (-not $vsPath) { throw "Visual Studio not found" }
+          $p = Start-Process -FilePath "$installerDir/vs_installer.exe" -Wait -PassThru -NoNewWindow -ArgumentList @(
+            'modify', '--installPath', "`"$vsPath`"",
+            '--add', 'Microsoft.VisualStudio.Component.VC.ATL',
+            '--quiet', '--norestart', '--nocache')
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "vs_installer exited $($p.ExitCode)" }
+          $atl = Get-ChildItem -Path "$vsPath/VC/Tools/MSVC" -Recurse -Filter atlbase.h -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $atl) { throw "atlbase.h still missing after installing ATL" }
+          # <MSVC version>/atlmfc/include/atlbase.h
+          $msvc = [version]$atl.Directory.Parent.Parent.Name
+          $toolset = if ($msvc.Minor -ge 50) { 'v145' } else { 'v143' }
+          Write-Host "ATL headers: $($atl.FullName) (MSVC $msvc), PlatformToolset: $toolset"
+          "PLATFORM_TOOLSET=$toolset" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: build x64
         shell: cmd
         run: |
-          msbuild "%SRC_DIR%\%PRODUCT_NAME%.sln" /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0 /m
+          msbuild "%SRC_DIR%\%PRODUCT_NAME%.sln" /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=%PLATFORM_TOOLSET% /p:WindowsTargetPlatformVersion=10.0 /m
 
       - name: normalize windows output to canonical case
         shell: pwsh
